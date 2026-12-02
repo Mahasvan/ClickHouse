@@ -24,6 +24,8 @@ If no rows are aggregated, an empty `MultiPolygon` is returned. If any row's geo
 
 `NULL` values are skipped and do not participate in the intersection. To treat `NULL` as an empty polygon instead, wrap the column with `ifNull`. Example: `ifNull(column, readWKTPolygon('POLYGON()'))`.
 
+Empty input geometries (a `Polygon` or `MultiPolygon` with no points) are also skipped and do not force the result to be empty. This deviates from strict set algebra, where an intersection with an empty set is empty. The deviation is deliberate: empty inputs in real data usually mean missing data, not empty geometry. Once the accumulated intersection becomes empty because two non-empty inputs do not overlap, it stays empty and later rows are skipped.
+
 Input geometries of type `Ring` or `Polygon` are internally upcast to `MultiPolygon` before the intersection is computed.
 
 The function uses [Boost.Geometry](https://www.boost.org/doc/libs/release/libs/geometry/) to compute the geometric intersection.

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <AggregateFunctions/AggregateFunctionGeoBinarySerialization.h>
+#include <AggregateFunctions/AggregateFunctionGeoValidation.h>
 #include <AggregateFunctions/IAggregateFunction.h>
 
 #include <Columns/ColumnArray.h>
@@ -22,11 +24,8 @@
 
 #include <boost/geometry.hpp>
 #include <boost/geometry/geometries/point_xy.hpp>
-#include <boost/geometry/io/wkt/wkt.hpp>
 
-#include <iomanip>
-#include <limits>
-#include <sstream>
+#include <optional>
 
 namespace DB
 {
@@ -65,6 +64,20 @@ private:
         if (accumulated.empty())
             return {};
 
+        /// Second line of defense: a hull over zero points is empty. `boost::geometry::convex_hull` over
+        /// only zero-vertex ranges never assigns its extreme points and emits uninitialized coordinates.
+        bool any_points = false;
+        for (const auto & poly : accumulated)
+        {
+            if (!poly.outer().empty())
+            {
+                any_points = true;
+                break;
+            }
+        }
+        if (!any_points)
+            return {};
+
         Polygon<Point> hull;
         boost::geometry::convex_hull(accumulated, hull);
 
@@ -74,8 +87,8 @@ private:
     }
 
     /// Replaces the accumulated polygons by their convex hull once there are too many of them.
-    /// The decision is based on the actual size of the accumulator, so that it also works for the states
-    /// that were merged from deserialized states.
+    /// The decision uses the actual size of the accumulator, so it also works for states merged
+    /// from deserialized states.
     void pruneIfNeeded(Data & state) const
     {
         if (state.accumulated.size() >= prune_interval)
@@ -83,8 +96,8 @@ private:
     }
 
     /// Returns `std::nullopt` for `Geometry`, whose rows are dispatched by their variant discriminator.
-    /// The custom geo type name takes precedence; only a type without a custom name (e.g. a computed
-    /// `Array(Array(Tuple(Float64, Float64)))`) is resolved structurally, the same way as for the other geo functions.
+    /// The custom geo type name takes precedence. A type without a custom name (e.g. a computed
+    /// `Array(Array(Tuple(Float64, Float64)))`) is resolved structurally, as for the other geo functions.
     static std::optional<GeometryColumnType> resolveInputType(const DataTypePtr & type)
     {
         if (type->getName() == "Geometry")
@@ -103,9 +116,9 @@ private:
 
 public:
     explicit AggregateFunctionGroupConvexHull(
-        const DataTypes & argument_types_, bool correct_geometry_ = true, size_t prune_interval_ = kDefaultPruneInterval)
+        const DataTypes & argument_types_, const Array & parameters_, bool correct_geometry_ = true, size_t prune_interval_ = kDefaultPruneInterval)
         : IAggregateFunctionDataHelper<Data, AggregateFunctionGroupConvexHull<Point>>(
-              argument_types_, {}, DataTypeFactory::instance().get("Ring"))
+              argument_types_, parameters_, DataTypeFactory::instance().get("Ring"))
         , input_type(resolveInputType(argument_types_.at(0)))
         , correct_geometry(correct_geometry_)
         , prune_interval(prune_interval_)
@@ -116,9 +129,21 @@ public:
 
     [[nodiscard]] bool allocatesMemoryInArena() const override { return false; }
 
+    /// `prune_interval` only controls when interior points are pruned to bound memory. Pruning is exact
+    /// (`conv(A ∪ B) = conv(conv(A) ∪ conv(B))`), so the parameter cannot change the result, and it is not
+    /// part of the serialized state. States built with different intervals are merge-compatible, the same
+    /// way `count` treats its states regardless of how they were produced.
+    /// Warning: this comparison uses only the name and the argument types. A future parameter that
+    /// changes the state layout must join the comparison.
+    [[nodiscard]] bool haveSameStateRepresentationImpl(const IAggregateFunction & rhs) const override
+    {
+        return this->getName() == rhs.getName() && this->haveEqualArgumentTypes(rhs);
+    }
+
     /// Accumulation helpers — shared by the main switch and the Geometry variant switch.
     static void accumulatePoint(Data & state, Point && point, bool should_correct)
     {
+        checkCoordinatesAreFinite(point);
         Polygon<Point> polygon;
         polygon.outer().push_back(std::move(point));
         if (should_correct)
@@ -129,6 +154,7 @@ public:
 
     static void accumulateMultiPoint(Data & state, MultiPoint<Point> && multipoint, bool should_correct)
     {
+        checkCoordinatesAreFinite(multipoint);
         if (multipoint.empty())
             return;
         Polygon<Point> polygon;
@@ -141,6 +167,12 @@ public:
 
     static void accumulateRing(Data & state, Ring<Point> && ring, bool should_correct)
     {
+        checkCoordinatesAreFinite(ring);
+        /// Empty inputs contribute no points. Skipping them keeps zero-vertex shells out of the accumulator.
+        /// `boost::geometry::convex_hull` over only zero-vertex ranges never assigns its extreme points,
+        /// and the output ring would contain uninitialized coordinates.
+        if (ring.empty())
+            return;
         Polygon<Point> polygon;
         polygon.outer() = std::move(ring);
         if (should_correct)
@@ -151,6 +183,11 @@ public:
 
     static void accumulatePolygon(Data & state, Polygon<Point> && poly, bool should_correct)
     {
+        checkCoordinatesAreFinite(poly);
+        if (poly.outer().empty())
+            return;
+        /// Hole vertices lie inside the outer ring, so they cannot affect the hull.
+        poly.inners().clear();
         if (should_correct)
             boost::geometry::correct(poly);
         state.accumulated.emplace_back(std::move(poly));
@@ -159,17 +196,24 @@ public:
 
     static void accumulateMultiPolygon(Data & state, MultiPolygon<Point> && mpoly, bool should_correct)
     {
+        checkCoordinatesAreFinite(mpoly);
         for (auto & poly : mpoly)
         {
+            if (poly.outer().empty())
+                continue;
+            poly.inners().clear();
             if (should_correct)
                 boost::geometry::correct(poly);
             state.accumulated.emplace_back(std::move(poly));
+            state.has_value = true;
         }
-        state.has_value = true;
     }
 
     static void accumulateLineString(Data & state, LineString<Point> && ls, bool should_correct)
     {
+        checkCoordinatesAreFinite(ls);
+        if (ls.empty())
+            return;
         Polygon<Point> polygon;
         polygon.outer().assign(ls.begin(), ls.end());
         if (should_correct)
@@ -180,15 +224,18 @@ public:
 
     static void accumulateMultiLineString(Data & state, MultiLineString<Point> && mls, bool should_correct)
     {
+        checkCoordinatesAreFinite(mls);
         for (auto & ls : mls)
         {
+            if (ls.empty())
+                continue;
             Polygon<Point> polygon;
             polygon.outer().assign(ls.begin(), ls.end());
             if (should_correct)
                 boost::geometry::correct(polygon);
             state.accumulated.emplace_back(std::move(polygon));
+            state.has_value = true;
         }
-        state.has_value = true;
     }
 
     void add(AggregateDataPtr __restrict place, const IColumn ** columns, size_t row_num, Arena *) const override
@@ -279,9 +326,9 @@ public:
 
     void serialize(ConstAggregateDataPtr __restrict place, WriteBuffer & buf, std::optional<size_t> /* version */) const override
     {
-        /// The state must not be modified here: `serialize` can be called concurrently on a shared state
-        /// (e.g. when the same column of a `Memory` table is read by several queries).
-        /// So the hull, which minimizes the serialized size, is computed into a local geometry.
+        /// The state must not change here. `serialize` can run concurrently on a shared state
+        /// (e.g. when several queries read the same column of a `Memory` table).
+        /// The hull minimizes the serialized size, so it is computed into a local geometry.
         const auto & state = this->data(place);
 
         writeBinaryLittleEndian(state.has_value, buf);
@@ -289,14 +336,7 @@ public:
             return;
 
         MultiPolygon<Point> hull = computeHull(state.accumulated);
-
-        std::stringstream wkt_stream; // STYLE_CHECK_ALLOW_STD_STRING_STREAM
-        wkt_stream.exceptions(std::ios::failbit);
-        wkt_stream << std::setprecision(std::numeric_limits<double>::max_digits10) << boost::geometry::wkt(hull);
-        std::string wkt_str = wkt_stream.str();
-
-        writeVarUInt(wkt_str.size(), buf);
-        buf.write(wkt_str.data(), wkt_str.size());
+        GeoBinarySerialization::writeMultiPolygonBinary(hull, buf);
     }
 
     void deserialize(AggregateDataPtr __restrict place, ReadBuffer & buf, std::optional<size_t> /* version */, Arena *) const override
@@ -307,18 +347,8 @@ public:
         if (!state.has_value)
             return;
 
-        /// The same layout as `writeVarUInt` + raw bytes in `serialize`, but with a check of the size.
-        String wkt_str;
-        readStringBinary(wkt_str, buf);
-
-        try
-        {
-            boost::geometry::read_wkt(wkt_str, state.accumulated);
-        }
-        catch (const boost::geometry::read_wkt_exception & e)
-        {
-            throw Exception(ErrorCodes::INCORRECT_DATA, "Cannot deserialize the state of aggregate function {}: {}", getName(), e.what());
-        }
+        const String function_name = getName();
+        GeoBinarySerialization::readMultiPolygonBinary(state.accumulated, buf, function_name.data());
     }
 
     void insertResultInto(AggregateDataPtr __restrict place, IColumn & to, Arena *) const override
@@ -327,19 +357,15 @@ public:
 
         auto & column_array = assert_cast<ColumnArray &>(to);
 
-        if (!state.has_value)
+        auto hull = computeHull(state.accumulated);
+        if (hull.empty())
         {
-            /// Insert an empty ring.
-            column_array.getOffsets().push_back(column_array.getOffsets().back());
+            column_array.insertDefault();
             return;
         }
 
-        /// Compute the convex hull of the accumulated multi-polygon.
-        Polygon<Point> hull_polygon;
-        boost::geometry::convex_hull(state.accumulated, hull_polygon);
-
         /// The result is the outer ring of the convex hull polygon.
-        const Ring<Point> & hull_ring = hull_polygon.outer();
+        const Ring<Point> & hull_ring = hull.front().outer();
 
         RingSerializer<Point> serializer;
         serializer.add(hull_ring);

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <AggregateFunctions/AggregateFunctionGeoBinarySerialization.h>
+#include <AggregateFunctions/AggregateFunctionGeoValidation.h>
 #include <AggregateFunctions/IAggregateFunction.h>
 
 #include <Columns/ColumnArray.h>
@@ -17,14 +19,14 @@
 #include <Functions/geometry.h>
 #include <Functions/geometryConverters.h>
 
+#include <Common/VectorWithMemoryTracking.h>
+
 #include <boost/geometry.hpp>
 #include <boost/geometry/geometries/point_xy.hpp>
-#include <boost/geometry/io/wkt/wkt.hpp>
 
-#include <iomanip>
-#include <limits>
+#include <algorithm>
+#include <bit>
 #include <optional>
-#include <sstream>
 
 namespace DB
 {
@@ -39,6 +41,12 @@ template <typename Point>
 struct AggregateFunctionGroupPolygonData
 {
     MultiPolygon<Point> accumulated;
+    /// Input geometries not yet folded into `accumulated`. The union policy buffers inputs here and folds
+    /// them in divide-and-conquer order once the buffer fills. Incremental one-by-one union is quadratic
+    /// in the size of the running union, and a balanced pairwise tree is not. PostGIS `ST_Union` uses
+    /// cascaded union for the same reason. The intersection policy never uses the buffer. Intersection
+    /// shrinks monotonically, so batching cannot help.
+    VectorWithMemoryTracking<MultiPolygon<Point>> pending;
     bool has_value = false;
 };
 
@@ -51,10 +59,10 @@ private:
     GeometryColumnType input_type;
     bool correct_geometry = true;
 
-    /// The custom geo type name (e.g. `LineString`) takes precedence; only a type without a custom name
-    /// (e.g. a computed `Array(Tuple(Float64, Float64))`) is resolved structurally, the same way as for the
+    /// The custom geo type name (e.g. `LineString`) takes precedence. A type without a custom name
+    /// (e.g. a computed `Array(Tuple(Float64, Float64))`) is resolved structurally, as for the
     /// other geo functions. Named non-areal types (`Point`, `LineString`, `MultiLineString`, `MultiPoint`)
-    /// share the storage layout with areal ones, but must not be reinterpreted as polygons.
+    /// share the storage layout with areal ones but must not be reinterpreted as polygons.
     static GeometryColumnType resolveInputType(const DataTypePtr & type)
     {
         auto geometry_type = getGeometryColumnTypeFromDataType(type);
@@ -77,6 +85,7 @@ private:
         {
             case GeometryColumnType::Ring: {
                 auto ring = getRingFromField<Point>(field);
+                checkCoordinatesAreFinite(ring);
                 if (ring.empty())
                     return std::nullopt;
                 Polygon<Point> polygon;
@@ -88,6 +97,7 @@ private:
             }
             case GeometryColumnType::Polygon: {
                 auto polygon = getPolygonFromField<Point>(field);
+                checkCoordinatesAreFinite(polygon);
                 if (polygon.outer().empty())
                     return std::nullopt;
                 if (should_correct)
@@ -97,6 +107,7 @@ private:
             }
             case GeometryColumnType::MultiPolygon: {
                 result = getMultiPolygonFromField<Point>(field);
+                checkCoordinatesAreFinite(result);
                 if (result.empty())
                     return std::nullopt;
                 if (should_correct)
@@ -121,6 +132,75 @@ public:
 
     [[nodiscard]] bool allocatesMemoryInArena() const override { return false; }
 
+    /// Number of buffered input geometries that triggers a divide-and-conquer fold. Sedona uses 1000 for
+    /// the same algorithm. ClickHouse states cross the network in distributed aggregation, so a smaller
+    /// buffer keeps serialized states small.
+    static constexpr size_t kUnionBufferSize = 256;
+
+    /// Folds the pending buffer into one multipolygon in divide-and-conquer order and merges the result
+    /// into `accumulated`. Union is associative, so the tree order changes only rounding noise, never the
+    /// semantics. The overlay cost at each tree level stays proportional to the total input size. This
+    /// avoids the quadratic cost of folding one input at a time into a growing union. PostGIS `ST_Union`
+    /// uses cascaded union (GEOS `UnaryUnionOp`) for the same reason.
+    static void flushPending(Data & state)
+    {
+        /// A throw inside the fold fails the query and destroys the state, so the moved-from entries
+        /// in `pending` need no rollback. All moved-from multipolygons destruct correctly.
+        if (state.pending.empty())
+            return;
+
+        /// Orders the inputs by the x-coordinate of the envelope center, so neighbors in the tree are
+        /// spatially close and their unions stay small. GEOS uses an STRtree for the same effect. The
+        /// ordering changes only rounding noise, never the semantics.
+        VectorWithMemoryTracking<std::pair<Float64, size_t>> order;
+        order.reserve(state.pending.size());
+        for (size_t i = 0; i < state.pending.size(); ++i)
+        {
+            boost::geometry::model::box<Point> box;
+            boost::geometry::envelope(state.pending[i], box);
+            order.emplace_back(boost::geometry::get<boost::geometry::min_corner, 0>(box) + boost::geometry::get<boost::geometry::max_corner, 0>(box), i);
+        }
+        std::stable_sort(order.begin(), order.end(), [](const auto & lhs, const auto & rhs) { return lhs.first < rhs.first; });
+
+        VectorWithMemoryTracking<MultiPolygon<Point>> work;
+        work.reserve(order.size());
+        for (const auto & [key, index] : order)
+            work.emplace_back(std::move(state.pending[index]));
+        state.pending.clear();
+
+        while (work.size() > 1)
+        {
+            VectorWithMemoryTracking<MultiPolygon<Point>> next;
+            next.reserve((work.size() + 1) / 2);
+            for (size_t i = 0; i < work.size(); i += 2)
+            {
+                if (i + 1 < work.size())
+                {
+                    MultiPolygon<Point> combined;
+                    Policy::combine(work[i], work[i + 1], combined);
+                    next.emplace_back(std::move(combined));
+                }
+                else
+                {
+                    next.emplace_back(std::move(work[i]));
+                }
+            }
+            work = std::move(next);
+        }
+
+        if (!state.has_value)
+        {
+            state.accumulated = std::move(work[0]);
+            state.has_value = true;
+        }
+        else
+        {
+            MultiPolygon<Point> combined;
+            Policy::combine(state.accumulated, work[0], combined);
+            state.accumulated = std::move(combined);
+        }
+    }
+
     void add(AggregateDataPtr __restrict place, const IColumn ** columns, size_t row_num, Arena *) const override
     {
         auto & state = this->data(place);
@@ -141,16 +221,25 @@ public:
         if (!current)
             return;
 
-        if (!state.has_value)
+        if constexpr (Policy::uses_buffer)
         {
-            state.accumulated = std::move(*current);
-            state.has_value = true;
+            state.pending.emplace_back(std::move(*current));
+            if (state.pending.size() >= kUnionBufferSize)
+                flushPending(state);
         }
         else
         {
-            MultiPolygon<Point> combined;
-            Policy::combine(state.accumulated, *current, combined);
-            state.accumulated = std::move(combined);
+            if (!state.has_value)
+            {
+                state.accumulated = std::move(*current);
+                state.has_value = true;
+            }
+            else
+            {
+                MultiPolygon<Point> combined;
+                Policy::combine(state.accumulated, *current, combined);
+                state.accumulated = std::move(combined);
+            }
         }
     }
 
@@ -159,61 +248,100 @@ public:
         auto & state = this->data(place);
         const auto & rhs_state = this->data(rhs);
 
-        if (!rhs_state.has_value)
+        if (!rhs_state.has_value && rhs_state.pending.empty())
             return;
 
-        if (!state.has_value)
+        if constexpr (Policy::uses_buffer)
         {
-            state.accumulated = rhs_state.accumulated;
-            state.has_value = true;
+            /// The accumulated geometry of `rhs` joins the buffer as one input. The merge then folds all
+            /// operands in one balanced tree instead of one union per merged state. Union is associative
+            /// and commutative, so the operand order cannot change the result.
+            for (const auto & mp : rhs_state.pending)
+                state.pending.emplace_back(mp);
+            if (rhs_state.has_value)
+                state.pending.emplace_back(rhs_state.accumulated);
+
+            if (state.pending.size() >= kUnionBufferSize)
+                flushPending(state);
         }
         else
         {
-            if (Policy::tryShortCircuitMerge(state.accumulated, rhs_state.accumulated))
+            if (!rhs_state.has_value)
                 return;
 
-            MultiPolygon<Point> combined;
-            Policy::combine(state.accumulated, rhs_state.accumulated, combined);
-            state.accumulated = std::move(combined);
+            if (!state.has_value)
+            {
+                state.accumulated = rhs_state.accumulated;
+                state.has_value = true;
+            }
+            else
+            {
+                if (Policy::tryShortCircuitMerge(state.accumulated, rhs_state.accumulated))
+                    return;
+
+                MultiPolygon<Point> combined;
+                Policy::combine(state.accumulated, rhs_state.accumulated, combined);
+                state.accumulated = std::move(combined);
+            }
         }
     }
 
     void serialize(ConstAggregateDataPtr __restrict place, WriteBuffer & buf, std::optional<size_t> /* version */) const override
     {
+        /// The state must not change here. `serialize` can run concurrently on a shared state.
+        /// The pending buffer travels as separate geometries, so no folding is needed.
         const auto & state = this->data(place);
 
         writeBinaryLittleEndian(state.has_value, buf);
-        if (!state.has_value)
-            return;
+        if (state.has_value)
+            GeoBinarySerialization::writeMultiPolygonBinary(state.accumulated, buf);
 
-        std::stringstream wkt_stream; // STYLE_CHECK_ALLOW_STD_STRING_STREAM
-        wkt_stream.exceptions(std::ios::failbit);
-        wkt_stream << std::setprecision(std::numeric_limits<double>::max_digits10) << boost::geometry::wkt(state.accumulated);
-        std::string wkt_str = wkt_stream.str();
-
-        writeVarUInt(wkt_str.size(), buf);
-        buf.write(wkt_str.data(), wkt_str.size());
+        writeVarUInt(state.pending.size(), buf);
+        for (const auto & mp : state.pending)
+            GeoBinarySerialization::writeMultiPolygonBinary(mp, buf);
     }
 
     void deserialize(AggregateDataPtr __restrict place, ReadBuffer & buf, std::optional<size_t> /* version */, Arena *) const override
     {
         auto & state = this->data(place);
 
+        const String function_name = getName();
+
         readBinaryLittleEndian(state.has_value, buf);
-        if (!state.has_value)
-            return;
+        if (state.has_value)
+            GeoBinarySerialization::readMultiPolygonBinary(state.accumulated, buf, function_name.data());
 
-        /// The same layout as `writeVarUInt` + raw bytes in `serialize`, but with a check of the size.
-        String wkt_str;
-        readStringBinary(wkt_str, buf);
+        uint64_t pending_count;
+        readVarUInt(pending_count, buf);
+        /// Invariant of `add` and `mergeImpl`: the buffer flushes as soon as it reaches the limit, so a
+        /// serialized state never carries more than `kUnionBufferSize - 1` pending geometries. Twice the
+        /// limit is the corruption bound — generous but bounded.
+        if (pending_count > kUnionBufferSize * 2)
+            throw Exception(
+                ErrorCodes::INCORRECT_DATA,
+                "Cannot deserialize the state of aggregate function {}: pending count {} exceeds the limit {}",
+                function_name,
+                pending_count,
+                kUnionBufferSize * 2);
 
-        try
+        if constexpr (!Policy::uses_buffer)
         {
-            boost::geometry::read_wkt(wkt_str, state.accumulated);
+            /// Intersection never buffers inputs. A nonzero pending count means a crafted state.
+            if (pending_count != 0)
+                throw Exception(
+                    ErrorCodes::INCORRECT_DATA,
+                    "Cannot deserialize the state of aggregate function {}: pending count {} in a state that never buffers",
+                    function_name,
+                    pending_count);
         }
-        catch (const boost::geometry::read_wkt_exception & e)
+
+        state.pending.clear();
+        /// No reserve of `pending_count` here either — same reason as in `readMultiPolygonBinary`.
+        for (uint64_t i = 0; i < pending_count; ++i)
         {
-            throw Exception(ErrorCodes::INCORRECT_DATA, "Cannot deserialize the state of aggregate function {}: {}", getName(), e.what());
+            MultiPolygon<Point> mp;
+            GeoBinarySerialization::readMultiPolygonBinary(mp, buf, function_name.data());
+            state.pending.emplace_back(std::move(mp));
         }
     }
 
@@ -223,9 +351,14 @@ public:
 
         auto & column_array = assert_cast<ColumnArray &>(to);
 
+        /// Buffered inputs are part of the logical state and must join the result. Mutation of the state
+        /// is safe here — aggregation for this group is complete.
+        if constexpr (Policy::uses_buffer)
+            flushPending(state);
+
         if (!state.has_value)
         {
-            column_array.getOffsets().push_back(column_array.getOffsets().back());
+            column_array.insertDefault();
             return;
         }
 

@@ -41,10 +41,13 @@ SELECT 'hull MultiLineString', wkt(groupConvexHull(mls)) FROM
 SELECT 'hull const Geometry', wkt(groupConvexHull([(0., 0.), (3., 0.), (0., 3.)]::MultiPoint::Geometry)) FROM numbers(3);
 
 -- A malformed serialized state is rejected with a proper exception.
-SELECT CAST(unhex('01ffffffffffffffff01'), 'AggregateFunction(groupConvexHull, Point)'); -- { serverError TOO_LARGE_STRING_SIZE }
-SELECT CAST(concat(unhex('0105'), 'hello'), 'AggregateFunction(groupConvexHull, Point)'); -- { serverError INCORRECT_DATA }
-SELECT CAST(concat(unhex('0105'), 'hello'), 'AggregateFunction(groupPolygonUnion, Polygon)'); -- { serverError INCORRECT_DATA }
-SELECT CAST(concat(unhex('010a'), 'POINT(1 2)'), 'AggregateFunction(groupPolygonIntersection, Polygon)'); -- { serverError INCORRECT_DATA }
+-- `01` is `has_value = true`; the following varint is a polygon count far beyond the limit.
+SELECT CAST(unhex('01ffffffffffffffff01'), 'AggregateFunction(groupConvexHull, Point)'); -- { serverError INCORRECT_DATA }
+-- A truncated state ends before the polygon content is read.
+SELECT CAST(unhex('0105'), 'AggregateFunction(groupConvexHull, Point)'); -- { serverError ATTEMPT_TO_READ_AFTER_EOF }
+SELECT CAST(unhex('0105'), 'AggregateFunction(groupPolygonUnion, Polygon)'); -- { serverError ATTEMPT_TO_READ_AFTER_EOF }
+-- `has_value` byte missing entirely.
+SELECT CAST(unhex(''), 'AggregateFunction(groupPolygonIntersection, Polygon)'); -- { serverError CANNOT_READ_ALL_DATA }
 
 -- A serialized state round-trips.
 SELECT 'state roundtrip', wkt(finalizeAggregation(CAST(unhex(hex(groupConvexHullState(p))), 'AggregateFunction(groupConvexHull, Point)')))

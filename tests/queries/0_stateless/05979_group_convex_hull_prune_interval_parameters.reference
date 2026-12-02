@@ -1,0 +1,5 @@
+[(0,0),(0,1),(1,0),(0,0)]
+[(0,0),(0,1),(1,0),(0,0)]
+AggregateFunction(groupConvexHull(10), Point)
+AggregateFunction(groupConvexHull, Point)
+POLYGON((0 0,4 16,3 9,2 4,1 1,0 0))
